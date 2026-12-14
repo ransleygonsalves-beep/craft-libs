@@ -561,8 +561,10 @@ mod archive_tests {
 }
 
 /// A native archive writer that keeps the streaming document serializer out of the consumer.
-pub struct ArchiveWriter {
-    inner: craft_zip::Writer,
+/// By default it builds the archive in memory; [`ArchiveWriter::to_writer`] writes it straight to
+/// a seekable destination (a file), so saving a large file doesn't hold a second copy of it.
+pub struct ArchiveWriter<W: std::io::Write + std::io::Seek = std::io::Cursor<Vec<u8>>> {
+    inner: craft_zip::Writer<W>,
 }
 
 impl ArchiveWriter {
@@ -570,18 +572,40 @@ impl ArchiveWriter {
         Self { inner: craft_zip::Writer::new() }
     }
 
+    pub fn finish(self) -> Result<Vec<u8>, craft_zip::Error> {
+        self.inner.finish()
+    }
+}
+
+impl<W: std::io::Write + std::io::Seek> ArchiveWriter<W> {
+    /// Write the archive to `destination` as members are added, without buffering it in memory.
+    pub fn to_writer(destination: W) -> Self {
+        Self { inner: craft_zip::Writer::to_writer(destination) }
+    }
+
+    /// Finish the archive and return its destination.
+    pub fn finish_into(self) -> Result<W, craft_zip::Error> {
+        self.inner.finish_into()
+    }
+
     pub fn add(&mut self, name: &str, bytes: &[u8], compression: craft_zip::Compression) -> Result<(), craft_zip::Error> {
         self.inner.add(name, bytes, compression)
+    }
+
+    /// Add a member by streaming it into the compressor (see [`craft_zip::Writer::add_with`]).
+    pub fn add_with(
+        &mut self,
+        name: &str,
+        compression: craft_zip::Compression,
+        write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> Result<(), craft_zip::Error> {
+        self.inner.add_with(name, compression, write)
     }
 
     pub fn add_document_json<D: Serialize>(&mut self, name: &str, document: &D, images: &[ImageIndexEntry]) -> Result<(), ArchiveWriteError> {
         self.inner
             .add_with(name, craft_zip::Compression::Level(3), |w| write_document_json(document, images, w).map_err(std::io::Error::other))
             .map_err(ArchiveWriteError::Archive)
-    }
-
-    pub fn finish(self) -> Result<Vec<u8>, craft_zip::Error> {
-        self.inner.finish()
     }
 }
 
@@ -614,6 +638,19 @@ mod streaming_writer_tests {
         let value: Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(value["name"], "streamed");
         assert_eq!(value["format"], FORMAT);
+    }
+
+    #[test]
+    fn an_archive_written_to_a_destination_reads_back_like_one_built_in_memory() {
+        let document = serde_json::json!({"name":"streamed"});
+        let mut writer = ArchiveWriter::to_writer(std::io::Cursor::new(Vec::new()));
+        writer.add_document_json("document.json", &document, &[]).unwrap();
+        writer.add("images/a", b"picture", Compression::Stored).unwrap();
+        let bytes = writer.finish_into().unwrap().into_inner();
+        let mut archive = Archive::open(&bytes, ArchiveLimits { max_entries: 4, max_total_bytes: 4096 }).unwrap();
+        let json = archive.read("document.json", 1024).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&json).unwrap()["name"], "streamed");
+        assert_eq!(archive.read("images/a", 1024).unwrap().unwrap(), b"picture");
     }
 }
 

@@ -94,8 +94,8 @@ pub fn clip_display(s: &str, max_chars: usize) -> String {
 /// Write the complete published-library member group into a native archive. The consumer maps
 /// its document to the neutral manifest and image index; path layout, compression, and shared
 /// image reuse stay here.
-pub fn write_members<'a, D: Serialize>(
-    writer: &mut super::ArchiveWriter,
+pub fn write_members<'a, D: Serialize, W: std::io::Write + std::io::Seek>(
+    writer: &mut super::ArchiveWriter<W>,
     manifest: &Manifest,
     document: &D,
     image_index: &[super::ImageIndexEntry],

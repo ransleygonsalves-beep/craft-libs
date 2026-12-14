@@ -4,6 +4,9 @@ use std::io::{Cursor, Seek, Write};
 
 use crate::Error;
 
+/// The size of the blocks [`Writer::add_with`] hands the compressor.
+const STREAM_BUFFER: usize = 1 << 16;
+
 /// How an entry is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compression {
@@ -104,7 +107,10 @@ impl<W: Write + Seek> Writer<W> {
     }
 
     /// Adds an entry by streaming it into the compressor, so large generated entries need not
-    /// first be buffered in memory. A name the archive already has is an error.
+    /// first be buffered in memory. A name the archive already has is an error. Small writes
+    /// (a serializer's, one token at a time) are gathered into [`STREAM_BUFFER`]-byte blocks
+    /// first: each write into the compressor has a cost of its own, which for a document of
+    /// a gigabyte written token by token came to minutes.
     pub fn add_with(&mut self, name: &str, compression: Compression, write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Result<(), Error> {
         let (method, level) = match compression {
             Compression::Stored => (zip::CompressionMethod::Stored, None),
@@ -118,7 +124,8 @@ impl<W: Write + Seek> Writer<W> {
             .large_file(true);
         let fail = |e: &dyn std::fmt::Display| Error::Write(format!("{name}: {e}"));
         self.zip.start_file(name, options).map_err(|e| fail(&e))?;
-        write(&mut self.zip).map_err(|e| fail(&e))
+        let mut out = std::io::BufWriter::with_capacity(STREAM_BUFFER, &mut self.zip);
+        write(&mut out).and_then(|()| out.flush()).map_err(|e| fail(&e))
     }
 
     /// Finishes writing and returns the underlying destination.
@@ -234,5 +241,18 @@ mod finish_tests {
         let bytes = ordinary.finish_into().unwrap().into_inner();
         let mut archive = crate::Archive::open(&bytes, crate::Limits { max_entries: 1, max_total_bytes: 32 }).unwrap();
         assert_eq!(archive.read("a.txt", 32).unwrap().unwrap(), b"ordinary text");
+    }
+
+    #[test]
+    fn a_streamed_entry_written_in_small_pieces_reads_back_whole() {
+        // More than one gathered block, ending part-way into the last, then another entry.
+        let text: Vec<u8> = (0..STREAM_BUFFER * 2 + 123).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut writer = Writer::new();
+        writer.add_with("doc.json", Compression::Level(3), |w| text.chunks(3).try_for_each(|piece| w.write_all(piece))).unwrap();
+        writer.add("after.txt", b"next", Compression::Stored).unwrap();
+        let bytes = writer.finish().unwrap();
+        let mut archive = crate::Archive::open(&bytes, crate::Limits { max_entries: 2, max_total_bytes: 1 << 20 }).unwrap();
+        assert!(archive.read("doc.json", 1 << 20).unwrap().unwrap() == text, "nothing held back in the gathering block");
+        assert_eq!(archive.read("after.txt", 32).unwrap().unwrap(), b"next");
     }
 }
